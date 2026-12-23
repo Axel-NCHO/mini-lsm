@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
-use anyhow::Result;
+use anyhow::{Error, Result};
 
 use crate::{
     iterators::{StorageIterator, merge_iterator::MergeIterator},
+    lsm_storage::TOMBSTONE,
     mem_table::MemTableIterator,
 };
 
@@ -31,7 +29,11 @@ pub struct LsmIterator {
 
 impl LsmIterator {
     pub(crate) fn new(iter: LsmIteratorInner) -> Result<Self> {
-        Ok(Self { inner: iter })
+        let mut this = Self { inner: iter };
+        while this.inner.is_valid() && this.inner.value() == TOMBSTONE {
+            this.inner.next()?;
+        }
+        Ok(this)
     }
 }
 
@@ -39,19 +41,23 @@ impl StorageIterator for LsmIterator {
     type KeyType<'a> = &'a [u8];
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        self.inner.is_valid()
     }
 
     fn key(&self) -> &[u8] {
-        unimplemented!()
+        self.inner.key().into_inner()
     }
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        self.inner.value()
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        self.inner.next()?;
+        while self.inner.is_valid() && self.inner.value() == TOMBSTONE {
+            self.inner.next()?;
+        }
+        Ok(())
     }
 }
 
@@ -79,18 +85,27 @@ impl<I: StorageIterator> StorageIterator for FusedIterator<I> {
         Self: 'a;
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        !self.has_errored && self.iter.is_valid()
     }
 
     fn key(&self) -> Self::KeyType<'_> {
-        unimplemented!()
+        self.iter.key()
     }
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        self.iter.value()
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        if self.has_errored {
+            return Err(Error::msg(
+                "you must not continue using this iterator after next returns an error",
+            ));
+        }
+        if let Err(err) = self.iter.next() {
+            self.has_errored = true;
+            return Err(err);
+        }
+        Ok(())
     }
 }

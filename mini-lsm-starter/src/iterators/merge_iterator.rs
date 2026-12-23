@@ -17,6 +17,8 @@
 
 use std::cmp::{self};
 use std::collections::BinaryHeap;
+use std::collections::binary_heap::PeekMut;
+use std::iter;
 
 use anyhow::Result;
 
@@ -59,7 +61,17 @@ pub struct MergeIterator<I: StorageIterator> {
 
 impl<I: StorageIterator> MergeIterator<I> {
     pub fn create(iters: Vec<Box<I>>) -> Self {
-        unimplemented!()
+        let mut heap = BinaryHeap::from_iter(
+            iters
+                .into_iter()
+                .filter(|iter| iter.is_valid())
+                .enumerate()
+                .map(|(idx, i)| HeapWrapper(idx, i)),
+        );
+        Self {
+            current: heap.pop(),
+            iters: heap,
+        }
     }
 }
 
@@ -69,18 +81,56 @@ impl<I: 'static + for<'a> StorageIterator<KeyType<'a> = KeySlice<'a>>> StorageIt
     type KeyType<'a> = KeySlice<'a>;
 
     fn key(&self) -> KeySlice<'_> {
-        unimplemented!()
+        self.current
+            .as_ref()
+            .map(|wrapper| wrapper.1.key())
+            .unwrap_or(KeySlice::from_slice(&[]))
     }
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        self.current
+            .as_ref()
+            .map(|wrapper| wrapper.1.value())
+            .unwrap_or(&[])
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        self.current
+            .as_ref()
+            .map(|wrapper| wrapper.1.is_valid())
+            .unwrap_or(false)
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        match std::mem::take(&mut self.current) {
+            None => {
+                self.current = self.iters.pop();
+            }
+            Some(mut cur) => {
+                while let Some(mut next_iter) = self.iters.peek_mut()
+                    && next_iter.1.key() == cur.1.key()
+                {
+                    if let Err(err) = next_iter.1.next() {
+                        PeekMut::pop(next_iter);
+                        return Err(err);
+                    }
+                    if !next_iter.1.is_valid() {
+                        PeekMut::pop(next_iter);
+                    }
+                }
+                cur.1.next()?;
+                if cur.1.is_valid() {
+                    if self.iters.peek_mut().is_some() {
+                        self.iters.extend(iter::once(cur));
+                        self.current = self.iters.pop();
+                    } else {
+                        self.current = Some(cur);
+                    }
+                } else {
+                    self.current = self.iters.pop()
+                }
+            }
+        };
+        Ok(())
     }
 }

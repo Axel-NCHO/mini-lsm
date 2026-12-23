@@ -31,14 +31,15 @@ use crate::compact::{
     CompactionController, CompactionOptions, LeveledCompactionController, LeveledCompactionOptions,
     SimpleLeveledCompactionController, SimpleLeveledCompactionOptions, TieredCompactionController,
 };
+use crate::iterators::merge_iterator::MergeIterator;
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
-use crate::mem_table::MemTable;
+use crate::mem_table::{MemTable, MemTableIterator};
 use crate::mvcc::LsmMvccInner;
 use crate::table::SsTable;
 
 pub type BlockCache = moka::sync::Cache<(usize, usize), Arc<Block>>;
-const TOMBSTONE: &[u8] = b"__tombstone__";
+pub(crate) const TOMBSTONE: &[u8] = b"__tombstone__";
 
 /// Represents the state of the storage engine.
 #[derive(Clone)]
@@ -387,9 +388,17 @@ impl LsmStorageInner {
     /// Create an iterator over a range of keys.
     pub fn scan(
         &self,
-        _lower: Bound<&[u8]>,
-        _upper: Bound<&[u8]>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
     ) -> Result<FusedIterator<LsmIterator>> {
-        unimplemented!()
+        let mts = {
+            let state = self.state.read();
+            iter::once(state.memtable.clone()).chain(state.imm_memtables.clone())
+        };
+        let iters: Vec<Box<MemTableIterator>> =
+            mts.map(|mt| Box::new(mt.scan(lower, upper))).collect();
+        Ok(FusedIterator::new(LsmIterator::new(
+            MergeIterator::create(iters),
+        )?))
     }
 }
