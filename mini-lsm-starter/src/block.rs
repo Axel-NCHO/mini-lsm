@@ -12,14 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
 mod builder;
 mod iterator;
 
 pub use builder::BlockBuilder;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 pub use iterator::BlockIterator;
 
 /// A block is the smallest unit of read and caching in LSM tree. It is a collection of sorted key-value pairs.
@@ -32,11 +29,33 @@ impl Block {
     /// Encode the internal data to the data layout illustrated in the course
     /// Note: You may want to recheck if any of the expected field is missing from your output
     pub fn encode(&self) -> Bytes {
-        unimplemented!()
+        let mut bytes = BytesMut::new();
+        bytes.extend(&self.data);
+        bytes.extend(self.offsets.iter().flat_map(|offset| offset.to_le_bytes()));
+        bytes.extend((self.offsets.len() as u16).to_le_bytes());
+        bytes.freeze()
     }
 
     /// Decode from the data layout, transform the input `data` to a single `Block`
     pub fn decode(data: &[u8]) -> Self {
-        unimplemented!()
+        let size = data.len();
+        let count = u16::from_le_bytes(
+            data[size - 2..size]
+                .try_into()
+                .expect("expected u16 for number of elements"),
+        );
+        let offset_start = size - 2 - (2 * count as usize);
+        let data_bytes = Vec::from_iter(data[0..offset_start].iter().copied());
+        let offsets = Vec::from_iter(
+            data[offset_start..size - 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| u16::from_le_bytes(*bytes)),
+        );
+        Self {
+            data: data_bytes,
+            offsets,
+        }
     }
 }

@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
 use crate::key::{KeySlice, KeyVec};
 
 use super::Block;
@@ -34,23 +31,53 @@ pub struct BlockBuilder {
 impl BlockBuilder {
     /// Creates a new block builder.
     pub fn new(block_size: usize) -> Self {
-        unimplemented!()
+        Self {
+            offsets: Vec::new(),
+            data: Vec::new(),
+            block_size,
+            first_key: KeyVec::new(),
+        }
     }
 
     /// Adds a key-value pair to the block. Returns false when the block is full.
     /// You may find the `bytes::BufMut` trait useful for manipulating binary data.
     #[must_use]
     pub fn add(&mut self, key: KeySlice, value: &[u8]) -> bool {
-        unimplemented!()
+        let entry_size = entry_size(&key, value);
+        if !self.first_key.is_empty() && self.size() + entry_size + 2 > self.block_size {
+            return false;
+        }
+        let key_size = key.len() as u16;
+        let val_size = value.len() as u16;
+        self.offsets.push(self.data.len() as u16);
+        self.data.extend(key_size.to_le_bytes());
+        self.data.extend(key.into_inner());
+        self.data.extend(val_size.to_le_bytes());
+        self.data.extend(value);
+        if self.first_key.is_empty() {
+            self.first_key = KeyVec::from_vec(key.into_inner().into())
+        }
+        true
     }
 
     /// Check if there is no key-value pair in the block.
     pub fn is_empty(&self) -> bool {
-        unimplemented!()
+        self.first_key.is_empty()
     }
 
     /// Finalize the block.
     pub fn build(self) -> Block {
-        unimplemented!()
+        Block {
+            data: self.data,
+            offsets: self.offsets,
+        }
     }
+
+    pub fn size(&self) -> usize {
+        self.data.len() + (2 * self.offsets.len()) + 2
+    }
+}
+
+fn entry_size(key: &KeySlice, value: &[u8]) -> usize {
+    2 + key.len() + 2 + value.len()
 }
