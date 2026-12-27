@@ -103,7 +103,7 @@ impl BlockIterator {
     }
 
     /// Position at entry `idx`, or become invalid if out of range.
-    fn seek_to(&mut self, idx: usize) {
+    pub(crate) fn seek_to(&mut self, idx: usize) {
         self.idx = idx;
         if idx >= self.block.offsets.len() {
             self.key.clear();

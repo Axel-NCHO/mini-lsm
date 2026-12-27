@@ -23,9 +23,9 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 pub use builder::SsTableBuilder;
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 pub use iterator::SsTableIterator;
 
 use crate::block::Block;
@@ -33,6 +33,8 @@ use crate::key::{KeyBytes, KeySlice};
 use crate::lsm_storage::BlockCache;
 
 use self::bloom::Bloom;
+
+const OFFSET_SIZE: u64 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockMeta {
@@ -48,17 +50,33 @@ impl BlockMeta {
     /// Encode block meta to a buffer.
     /// You may add extra fields to the buffer,
     /// in order to help keep track of `first_key` when decoding from the same buffer in the future.
-    pub fn encode_block_meta(
-        block_meta: &[BlockMeta],
-        #[allow(clippy::ptr_arg)] // remove this allow after you finish
-        buf: &mut Vec<u8>,
-    ) {
-        unimplemented!()
+    pub fn encode_block_meta(block_meta: &[BlockMeta], buf: &mut Vec<u8>) {
+        // [offset (4B)][first_key_size (2B)][first_key][last_key_size (2B)][last_key]
+        for meta in block_meta {
+            buf.extend((meta.offset as u32).to_le_bytes());
+            buf.extend((meta.first_key.len() as u16).to_le_bytes());
+            buf.extend(meta.first_key.as_key_slice().into_inner());
+            buf.extend((meta.last_key.len() as u16).to_le_bytes());
+            buf.extend(meta.last_key.as_key_slice().into_inner());
+        }
     }
 
     /// Decode block meta from a buffer.
-    pub fn decode_block_meta(buf: impl Buf) -> Vec<BlockMeta> {
-        unimplemented!()
+    pub fn decode_block_meta(mut buf: impl Buf) -> Vec<BlockMeta> {
+        let mut metas: Vec<BlockMeta> = Vec::new();
+        while buf.remaining() != 0 {
+            let offset = buf.get_u32_le() as usize;
+            let key_size = buf.get_u16_le();
+            let first_key = KeyBytes::from_bytes(buf.copy_to_bytes(key_size as usize));
+            let key_size = buf.get_u16_le();
+            let last_key = KeyBytes::from_bytes(buf.copy_to_bytes(key_size as usize));
+            metas.push(BlockMeta {
+                offset,
+                first_key,
+                last_key,
+            });
+        }
+        metas
     }
 }
 
@@ -122,7 +140,29 @@ impl SsTable {
 
     /// Open SSTable from a file.
     pub fn open(id: usize, block_cache: Option<Arc<BlockCache>>, file: FileObject) -> Result<Self> {
-        unimplemented!()
+        let extra_start = file.size() - OFFSET_SIZE;
+        let block_meta_offset =
+            u32::from_le_bytes(file.read(extra_start, OFFSET_SIZE)?.as_slice().try_into()?) as u64;
+        let block_meta_len = extra_start - block_meta_offset;
+        let block_meta_bytes = Bytes::from_owner(file.read(block_meta_offset, block_meta_len)?);
+        let block_meta = BlockMeta::decode_block_meta(block_meta_bytes);
+        Ok(Self {
+            block_meta_offset: block_meta_offset as usize,
+            id,
+            block_cache,
+            first_key: block_meta
+                .first()
+                .map(|meta| meta.first_key.clone())
+                .unwrap_or_default(),
+            last_key: block_meta
+                .last()
+                .map(|meta| meta.last_key.clone())
+                .unwrap_or_default(),
+            bloom: None,
+            max_ts: 0,
+            file,
+            block_meta,
+        })
     }
 
     /// Create a mock SST with only first key + last key metadata
@@ -147,19 +187,39 @@ impl SsTable {
 
     /// Read a block from the disk.
     pub fn read_block(&self, block_idx: usize) -> Result<Arc<Block>> {
-        unimplemented!()
+        let offset = self
+            .block_meta
+            .get(block_idx)
+            .context("block index out of bounds")?
+            .offset;
+        let offset_end = self
+            .block_meta
+            .get(block_idx + 1)
+            .map_or(self.block_meta_offset, |meta| meta.offset);
+        let range = offset..offset_end;
+        let block_bytes = self.file.read(offset as u64, range.len() as u64)?;
+        Ok(Arc::new(Block::decode(&block_bytes)))
     }
 
     /// Read a block from disk, with block cache. (Day 4)
     pub fn read_block_cached(&self, block_idx: usize) -> Result<Arc<Block>> {
-        unimplemented!()
+        if let Some(cache) = &self.block_cache {
+            cache
+                .try_get_with((self.id, block_idx), || self.read_block(block_idx))
+                .map_err(|e| anyhow::anyhow!("{:#}", e))
+        } else {
+            self.read_block(block_idx)
+        }
     }
 
     /// Find the block that may contain `key`.
     /// Note: You may want to make use of the `first_key` stored in `BlockMeta`.
     /// You may also assume the key-value pairs stored in each consecutive block are sorted.
     pub fn find_block_idx(&self, key: KeySlice) -> usize {
-        unimplemented!()
+        // binary search
+        self.block_meta
+            .partition_point(|meta| meta.first_key.as_key_slice() <= key)
+            .saturating_sub(1)
     }
 
     /// Get number of data blocks.
