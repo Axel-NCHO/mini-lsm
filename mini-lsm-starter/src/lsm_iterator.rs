@@ -12,28 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Bound;
+
 use anyhow::{Error, Result};
+use bytes::Bytes;
 
 use crate::{
-    iterators::{StorageIterator, merge_iterator::MergeIterator},
+    iterators::{
+        StorageIterator, merge_iterator::MergeIterator, two_merge_iterator::TwoMergeIterator,
+    },
     lsm_storage::TOMBSTONE,
     mem_table::MemTableIterator,
+    table::SsTableIterator,
 };
 
 /// Represents the internal type for an LSM iterator. This type will be changed across the course for multiple times.
-type LsmIteratorInner = MergeIterator<MemTableIterator>;
+type LsmIteratorInner =
+    TwoMergeIterator<MergeIterator<MemTableIterator>, MergeIterator<SsTableIterator>>;
 
 pub struct LsmIterator {
     inner: LsmIteratorInner,
+    end_bound: Bound<Bytes>,
 }
 
 impl LsmIterator {
-    pub(crate) fn new(iter: LsmIteratorInner) -> Result<Self> {
-        let mut this = Self { inner: iter };
-        while this.inner.is_valid() && this.inner.value() == TOMBSTONE {
-            this.inner.next()?;
-        }
+    pub(crate) fn new(iter: LsmIteratorInner, end_bound: Bound<Bytes>) -> Result<Self> {
+        let mut this = Self {
+            inner: iter,
+            end_bound,
+        };
+        this.skip_tombstones()?;
         Ok(this)
+    }
+
+    fn skip_tombstones(&mut self) -> Result<()> {
+        while self.is_valid() && self.value() == TOMBSTONE {
+            self.inner.next()?;
+        }
+        Ok(())
     }
 }
 
@@ -42,6 +58,11 @@ impl StorageIterator for LsmIterator {
 
     fn is_valid(&self) -> bool {
         self.inner.is_valid()
+            && match &self.end_bound {
+                Bound::Unbounded => true,
+                Bound::Included(end) => self.key() <= end.as_ref(),
+                Bound::Excluded(end) => self.key() < end.as_ref(),
+            }
     }
 
     fn key(&self) -> &[u8] {
@@ -54,10 +75,7 @@ impl StorageIterator for LsmIterator {
 
     fn next(&mut self) -> Result<()> {
         self.inner.next()?;
-        while self.inner.is_valid() && self.inner.value() == TOMBSTONE {
-            self.inner.next()?;
-        }
-        Ok(())
+        self.skip_tombstones()
     }
 }
 
@@ -102,7 +120,9 @@ impl<I: StorageIterator> StorageIterator for FusedIterator<I> {
                 "you must not continue using this iterator after next returns an error",
             ));
         }
-        if let Err(err) = self.iter.next() {
+        if self.is_valid()
+            && let Err(err) = self.iter.next()
+        {
             self.has_errored = true;
             return Err(err);
         }

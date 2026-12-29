@@ -31,15 +31,18 @@ use crate::compact::{
     CompactionController, CompactionOptions, LeveledCompactionController, LeveledCompactionOptions,
     SimpleLeveledCompactionController, SimpleLeveledCompactionOptions, TieredCompactionController,
 };
+use crate::iterators::StorageIterator;
 use crate::iterators::merge_iterator::MergeIterator;
+use crate::iterators::two_merge_iterator::TwoMergeIterator;
+use crate::key::KeySlice;
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
 use crate::mem_table::{MemTable, MemTableIterator};
 use crate::mvcc::LsmMvccInner;
-use crate::table::SsTable;
+use crate::table::{SsTable, SsTableIterator};
 
 pub type BlockCache = moka::sync::Cache<(usize, usize), Arc<Block>>;
-pub(crate) const TOMBSTONE: &[u8] = b"__tombstone__";
+pub(crate) const TOMBSTONE: &[u8] = b"";
 
 /// Represents the state of the storage engine.
 #[derive(Clone)]
@@ -48,7 +51,7 @@ pub struct LsmStorageState {
     pub memtable: Arc<MemTable>,
     /// Immutable memtables, from latest to earliest.
     pub imm_memtables: Vec<Arc<MemTable>>,
-    /// L0 SSTs, from latest to earliest.
+    /// L0 SSTs, from latest to oldest.
     pub l0_sstables: Vec<usize>,
     /// SsTables sorted by key range; L1 - L_max for leveled compaction, or tiers for tiered
     /// compaction.
@@ -302,10 +305,31 @@ impl LsmStorageInner {
     /// Get a key from the storage. In day 7, this can be further optimized by using a bloom filter.
     pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         let state = self.state.read().clone();
-        let first = iter::once(&state.memtable)
+
+        // Any memtable hit is final, including a tombstone
+        if let Some(value) = iter::once(&state.memtable)
             .chain(&state.imm_memtables)
-            .find_map(|mt| mt.get(key));
-        Ok(first.filter(|v| v.as_ref() != TOMBSTONE))
+            .find_map(|mt| mt.get(key))
+        {
+            return Ok(Some(value).filter(|v| v.as_ref() != TOMBSTONE));
+        }
+        let iters = state
+            .l0_sstables
+            .iter()
+            .map(|id| {
+                SsTableIterator::create_and_seek_to_key(
+                    state.sstables[id].clone(),
+                    KeySlice::from_slice(key),
+                )
+                .map(Box::new)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let merged = MergeIterator::create(iters);
+        if merged.is_valid() && merged.key().into_inner() == key && merged.value() != TOMBSTONE {
+            Ok(Some(Bytes::copy_from_slice(merged.value())))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Write a batch of data into the storage. Implement in week 2 day 7.
@@ -391,14 +415,42 @@ impl LsmStorageInner {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Result<FusedIterator<LsmIterator>> {
-        let mts = {
+        let (mts, ssts) = {
             let state = self.state.read();
-            iter::once(state.memtable.clone()).chain(state.imm_memtables.clone())
+            let mts = iter::once(state.memtable.clone()).chain(state.imm_memtables.clone());
+            let ssts: Vec<_> = state
+                .l0_sstables
+                .iter()
+                .map(|id| state.sstables[id].clone())
+                .collect();
+            (mts, ssts)
         };
-        let iters: Vec<Box<MemTableIterator>> =
+        let mt_iters: Vec<Box<MemTableIterator>> =
             mts.map(|mt| Box::new(mt.scan(lower, upper))).collect();
+        let mut sst_iters = Vec::with_capacity(ssts.len());
+        for sst in ssts {
+            let iter = match lower {
+                Bound::Included(key) => {
+                    SsTableIterator::create_and_seek_to_key(sst, KeySlice::from_slice(key))?
+                }
+                Bound::Excluded(key) => {
+                    let mut iter =
+                        SsTableIterator::create_and_seek_to_key(sst, KeySlice::from_slice(key))?;
+                    if iter.is_valid() && iter.key().into_inner() == key {
+                        iter.next()?;
+                    }
+                    iter
+                }
+                Bound::Unbounded => SsTableIterator::create_and_seek_to_first(sst)?,
+            };
+            sst_iters.push(Box::new(iter));
+        }
         Ok(FusedIterator::new(LsmIterator::new(
-            MergeIterator::create(iters),
+            TwoMergeIterator::create(
+                MergeIterator::create(mt_iters),
+                MergeIterator::create(sst_iters),
+            )?,
+            upper.map(Bytes::copy_from_slice),
         )?))
     }
 }

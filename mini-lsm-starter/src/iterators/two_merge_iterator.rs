@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
-#![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
-
 use anyhow::Result;
 
 use super::StorageIterator;
+
+enum CurrentIterator {
+    A,
+    B,
+}
 
 /// Merges two iterators of different types into one. If the two iterators have the same key, only
 /// produce the key once and prefer the entry from A.
@@ -25,6 +27,7 @@ pub struct TwoMergeIterator<A: StorageIterator, B: StorageIterator> {
     a: A,
     b: B,
     // Add fields as need
+    current: Option<CurrentIterator>,
 }
 
 impl<
@@ -33,7 +36,26 @@ impl<
 > TwoMergeIterator<A, B>
 {
     pub fn create(a: A, b: B) -> Result<Self> {
-        unimplemented!()
+        Ok(Self {
+            current: Self::choose_current(&a, &b),
+            a,
+            b,
+        })
+    }
+
+    fn choose_current(a: &A, b: &B) -> Option<CurrentIterator> {
+        match (a.is_valid(), b.is_valid()) {
+            (false, false) => None,
+            (false, true) => Some(CurrentIterator::B),
+            (true, false) => Some(CurrentIterator::A),
+            (true, true) => {
+                if a.key() <= b.key() {
+                    Some(CurrentIterator::A)
+                } else {
+                    Some(CurrentIterator::B)
+                }
+            }
+        }
     }
 }
 
@@ -45,18 +67,42 @@ impl<
     type KeyType<'a> = A::KeyType<'a>;
 
     fn key(&self) -> Self::KeyType<'_> {
-        unimplemented!()
+        match self.current {
+            Some(CurrentIterator::A) | None => self.a.key(),
+            Some(CurrentIterator::B) => self.b.key(),
+        }
     }
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        match self.current {
+            Some(CurrentIterator::A) | None => self.a.value(),
+            Some(CurrentIterator::B) => self.b.value(),
+        }
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        self.current.is_some()
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        match self.current {
+            Some(CurrentIterator::A) => {
+                while self.b.is_valid() && self.b.key() == self.a.key() {
+                    self.b.next()?;
+                }
+                self.a.next()?;
+                self.current = Self::choose_current(&self.a, &self.b);
+                Ok(())
+            }
+            Some(CurrentIterator::B) => {
+                while self.a.is_valid() && self.a.key() == self.b.key() {
+                    self.a.next()?;
+                }
+                self.b.next()?;
+                self.current = Self::choose_current(&self.a, &self.b);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 }
